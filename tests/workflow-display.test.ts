@@ -1079,3 +1079,100 @@ describe("createToolUpdateWorkflowDisplay live tick", () => {
     assert.equal(onUpdate.mock.callCount(), 1, "no start time, no ticking");
   });
 });
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Stall warning
+// ═══════════════════════════════════════════════════════════════════════════
+
+describe("stallInfo", () => {
+  const NOW = 10_000_000;
+  const baseSnapshot = () => {
+    const snap: any = {
+      name: "wf",
+      phases: ["P1"],
+      logs: [],
+      agents: [
+        { id: 1, label: "audit_auth", status: "running", phase: "P1", prompt: "x", startedAtMs: NOW - 184_000 },
+        { id: 2, label: "scan", status: "running", phase: "P1", prompt: "y", startedAtMs: NOW - 20_000 },
+        { id: 3, label: "early", status: "done", phase: "P1", prompt: "z", startedAtMs: NOW - 900_000 },
+      ],
+      agentCount: 3,
+      runningCount: 2,
+      doneCount: 1,
+      errorCount: 0,
+      startedAtMs: NOW - 200_000,
+      lastProgressAtMs: NOW - 130_000,
+    };
+    return snap;
+  };
+
+  it("reports silence past the threshold and the longest-running agent", async () => {
+    const { stallInfo } = await loadDisplay();
+    const info = stallInfo(baseSnapshot(), NOW);
+    assert.equal(info.silentMs, 130_000);
+    assert.equal(info.stalled, true);
+    assert.deepEqual(info.longest, { label: "audit_auth", ms: 184_000 });
+  });
+
+  it("is inert below the threshold, when disabled, and for finished runs", async () => {
+    const { stallInfo } = await loadDisplay();
+    assert.equal(stallInfo(baseSnapshot(), NOW, 200_000).stalled, false, "below threshold");
+    assert.equal(stallInfo(baseSnapshot(), NOW, 0).stalled, false, "0 disables the warning");
+    const finished = { ...baseSnapshot(), durationMs: 200_000 };
+    assert.equal(stallInfo(finished, NOW).stalled, false, "finished run never warns");
+  });
+
+  it("falls back to the execution start when no progress stamp was recorded", async () => {
+    const { stallInfo } = await loadDisplay();
+    const snap = { ...baseSnapshot(), lastProgressAtMs: undefined };
+    const info = stallInfo(snap, NOW);
+    assert.equal(info.silentMs, 200_000, "measured from startedAtMs when no progress stamp exists");
+    assert.equal(info.stalled, true);
+  });
+});
+
+describe("renderWorkflowLines stall warning", () => {
+  const NOW = 10_000_000;
+  const snapWithStall = async () => {
+    const { createWorkflowSnapshot } = await loadDisplay();
+    const snap = createWorkflowSnapshot(fakeMeta("stuck-wf", "d", ["P1"]));
+    snap.startedAtMs = NOW - 200_000;
+    snap.lastProgressAtMs = NOW - 130_000;
+    snap.agents = [
+      agent(1, "audit_auth", "running", "P1", {}) as never,
+      agent(2, "scan", "running", "P1", {}) as never,
+    ];
+    (snap.agents[0] as any).startedAtMs = NOW - 184_000;
+    (snap.agents[1] as any).startedAtMs = NOW - 20_000;
+    return snap;
+  };
+
+  it("warns in the header and names the longest-running agent", async () => {
+    const { renderWorkflowLines, recomputeWorkflowSnapshot } = await loadDisplay();
+    const snap = recomputeWorkflowSnapshot(await snapWithStall());
+    const header = renderWorkflowLines(snap, {}, undefined, NOW)[0];
+    assert.ok(
+      header.includes("⚠ no progress 2m10s (audit_auth 3m04s)"),
+      `header should carry the stall warning (got: ${header})`,
+    );
+  });
+
+  it("stays quiet below the configured threshold", async () => {
+    const { renderWorkflowLines, recomputeWorkflowSnapshot } = await loadDisplay();
+    const snap = recomputeWorkflowSnapshot(await snapWithStall());
+    const header = renderWorkflowLines(snap, { stallThresholdMs: 300_000 }, undefined, NOW)[0];
+    assert.ok(!header.includes("⚠"), "no warning below threshold");
+  });
+
+  it("shows per-agent elapsed time on running agent rows only", async () => {
+    const { renderWorkflowLines, recomputeWorkflowSnapshot } = await loadDisplay();
+    const snap = recomputeWorkflowSnapshot(await snapWithStall());
+    snap.agents.push(agent(3, "early", "done", "P1") as never);
+    (snap.agents[2] as any).startedAtMs = NOW - 900_000;
+    const text = renderWorkflowLines(snap, {}, undefined, NOW).join("\n");
+    const runningLine = text.split("\n").find((l) => l.includes("audit_auth"));
+    const doneLine = text.split("\n").find((l) => l.includes("early"));
+    assert.ok(runningLine?.includes("3m04s"), `running agent row shows elapsed (got: ${runningLine})`);
+    assert.ok(!doneLine?.includes("15m00s"), "finished agent rows do not show a live clock");
+  });
+});

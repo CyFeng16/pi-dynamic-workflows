@@ -7552,3 +7552,41 @@ test(
     await promise.catch(() => undefined);
   }),
 );
+
+test(
+  "live snapshots track lastProgressAtMs and per-agent startedAtMs",
+  withTempCwd(async (cwd) => {
+    let release: (() => void) | undefined;
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const manager = new WorkflowManager({
+      cwd,
+      agent: {
+        async run(_prompt, options) {
+          options?.onUsageProgress?.({ input: 5, output: 5, total: 10, cost: 0, cacheRead: 0, cacheWrite: 0 });
+          await blocked;
+          return "done";
+        },
+      },
+    });
+    const { runId, promise } = manager.startInBackground(oneAgentScript);
+    let captured: { lastProgressAtMs?: number; agentStartedAtMs?: number } | undefined;
+    while (!captured) {
+      const snap = manager.getSnapshot(runId);
+      const running = snap?.agents.find((a) => a.status === "running");
+      if (snap && running) {
+        captured = { lastProgressAtMs: snap.lastProgressAtMs, agentStartedAtMs: running.startedAtMs };
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    assert.ok(typeof captured.lastProgressAtMs === "number", "run snapshot records the last progress stamp");
+    assert.ok(typeof captured.agentStartedAtMs === "number", "running agent carries its start time");
+    assert.ok(captured.lastProgressAtMs <= Date.now() + 1000, "progress stamp is a live epoch-ms clock");
+    release?.();
+    await promise;
+    const settled = manager.getSnapshot(runId);
+    assert.ok((settled?.lastProgressAtMs ?? 0) >= captured.lastProgressAtMs, "later progress events advance the stamp");
+  }),
+);

@@ -767,6 +767,7 @@ export class WorkflowManager extends EventEmitter {
         doneCount: 0,
         errorCount: 0,
         startedAtMs: startedAt.getTime(),
+        lastProgressAtMs: startedAt.getTime(),
       },
       controller,
       startedAt,
@@ -911,6 +912,7 @@ export class WorkflowManager extends EventEmitter {
         doneCount: 0,
         errorCount: 0,
         startedAtMs: startedAt.getTime(),
+        lastProgressAtMs: startedAt.getTime(),
       },
       controller: new AbortController(),
       startedAt,
@@ -988,6 +990,9 @@ export class WorkflowManager extends EventEmitter {
     // execution's progress callback would otherwise keep driving live UI
     // (task panel, etc.) for a run that's been superseded or deleted.
     const progress = () => {
+      // Every live progress event is liveness evidence for the stall warning:
+      // stamp it before the callback so the snapshot handed out carries it.
+      managed.snapshot.lastProgressAtMs = Date.now();
       if (this.isCurrent(managed)) onProgress?.(managed.snapshot);
     };
     // Live per-call display updates are keyed by the same unique `id` upstream
@@ -1173,6 +1178,10 @@ export class WorkflowManager extends EventEmitter {
               : undefined;
           const timestamp = priorTimestamp ?? { startedAt: new Date().toISOString() };
           managed.agentTimestamps.set(id, { ...timestamp });
+          // Mirror the row's start into the snapshot so live surfaces can show
+          // how long this running agent has been going (stall diagnostics).
+          const agentStartedAtMs = Date.parse(timestamp.startedAt);
+          if (Number.isFinite(agentStartedAtMs)) agentSnapshot.startedAtMs = agentStartedAtMs;
           // A replayed event is ALWAYS a replay (journal hit) — arm it even
           // when the call left no persisted timestamp, so onAgentEnd never
           // treats it as live and erases seeded endedAt/tokens.
@@ -2160,6 +2169,7 @@ export class WorkflowManager extends EventEmitter {
         // deltas accumulate on top of this rather than starting from scratch.
         tokenUsage: priorTokenUsage,
         startedAtMs: startedAt.getTime(),
+        lastProgressAtMs: startedAt.getTime(),
       }),
       controller,
       startedAt,

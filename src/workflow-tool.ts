@@ -370,6 +370,7 @@ export function createWorkflowTool(options: WorkflowToolOptions = {}): ToolDefin
         streamToolUpdates: true,
         maxAgents: 4,
         showResultPreviews: false,
+        stallThresholdMs: loadWorkflowSettings({ cwd }).stallThresholdMs,
       });
 
       // Coalesced progress rendering state (see onProgress below).

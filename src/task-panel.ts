@@ -25,10 +25,13 @@ import {
 } from "./delivery-state.js";
 import {
   aggregateAgentUsage,
+  DEFAULT_STALL_THRESHOLD_MS,
   fmtCost,
   fmtElapsed,
+  fmtStallWarning,
   fmtTokenSegment,
   shorten,
+  stallInfo,
   statusIcon,
   tokenFigures,
   type WorkflowAgentSnapshot,
@@ -1532,6 +1535,7 @@ export function renderPanel(
   theme: Theme,
   width?: number,
   now: number = Date.now(),
+  stallThresholdMs: number = DEFAULT_STALL_THRESHOLD_MS,
 ): string[] {
   const all = manager.listRuns();
   const active = all.filter((r) => r.status === "running" || r.status === "paused");
@@ -1546,7 +1550,11 @@ export function renderPanel(
     const phase = live?.snapshot.currentPhase ? ` · ${live.snapshot.currentPhase}` : "";
     const startedAtMs = runStartedAtMs(live?.snapshot, r.startedAt);
     const elapsed = startedAtMs !== undefined ? ` · ⏱ ${fmtElapsed(now - startedAtMs)}` : "";
-    return `  ${icon} ${r.workflowName}  ${done}/${agents?.length ?? summary.total} agents${phase}${elapsed}`;
+    // Only a running run can be stalled: a paused one is legitimately silent.
+    const warning =
+      r.status === "running" && live ? fmtStallWarning(stallInfo(live.snapshot, now, stallThresholdMs)) : "";
+    const stalled = warning ? ` · ${warning}` : "";
+    return `  ${icon} ${r.workflowName}  ${done}/${agents?.length ?? summary.total} agents${phase}${elapsed}${stalled}`;
   });
   const pendingRows = pending.map((r) => `  ⏳ ${r.workflowName}  ${r.status}, result delivery pending`);
   // Finished runs leave this live panel but are kept in the navigator. Tell the
@@ -1634,6 +1642,7 @@ function renderRunBody(
   agents: WorkflowAgentSnapshot[],
   maxAgents: number,
   theme: Theme,
+  now: number,
 ): string[] {
   const dim = (t: string) => theme.fg("dim", t);
   const lines: string[] = [];
@@ -1671,7 +1680,9 @@ function renderRunBody(
       const tok = segment ? dim(` ${segment}`) : "";
       const mdl = shortModel(a.model);
       const model = mdl ? dim(` · ${mdl}`) : "";
-      lines.push(`    [${a.id}] ${statusIcon(a.status)} ${shorten(a.label, 40)}${tok}${model}`);
+      lines.push(
+        `    [${a.id}] ${statusIcon(a.status)} ${shorten(a.label, 40)}${tok}${model}${a.status === "running" && a.startedAtMs !== undefined ? dim(` · ⏱ ${fmtElapsed(now - a.startedAtMs)}`) : ""}`,
+      );
     }
     if (phaseAgents.length > visible.length) {
       lines.push(dim(`    … ${phaseAgents.length - visible.length} earlier agents`));
@@ -1691,6 +1702,7 @@ export function renderPanelDetailed(
   width: number | undefined,
   maxAgents: number,
   now: number,
+  stallThresholdMs: number = DEFAULT_STALL_THRESHOLD_MS,
 ): string[] {
   const all = manager.listRuns();
   const active = all.filter((r) => r.status === "running" || r.status === "paused");
@@ -1719,6 +1731,8 @@ export function renderPanelDetailed(
     const rate = r.status === "running" ? tokensPerSecond(r.runId) : 0;
     const startedAtMs = runStartedAtMs(snap, r.startedAt);
     const elapsed = startedAtMs === undefined ? "" : `⏱ ${fmtElapsed(now - startedAtMs)}`;
+    // Running runs only: a paused run is legitimately silent.
+    const stalled = r.status === "running" && snap ? fmtStallWarning(stallInfo(snap, now, stallThresholdMs)) : "";
     const meta = [
       `${done}/${snap ? agents.length : summary.total} agents`,
       snap?.currentPhase || "",
@@ -1727,11 +1741,12 @@ export function renderPanelDetailed(
       usage?.cost ? fmtCost(usage.cost) : "",
       rate > 0 ? `${tokenRateIsEstimated(r.runId) ? "~" : ""}${Math.round(rate)} tok/s` : "",
       elapsed,
+      stalled,
     ]
       .filter(Boolean)
       .join(" · ");
     out.push(`  ${icon} ${theme.bold(r.workflowName)}  ${dim(meta)}`);
-    if (snap) out.push(...renderRunBody(snap, agents, maxAgents, theme));
+    if (snap) out.push(...renderRunBody(snap, agents, maxAgents, theme, now));
   }
 
   for (const r of pending) {
@@ -1802,10 +1817,19 @@ export function installTaskPanel(
       const comp: Component & { dispose?(): void } = {
         render: (width: number) => {
           const s = settings();
+          const now = Date.now();
+          const stallThresholdMs = s.stallThresholdMs ?? DEFAULT_STALL_THRESHOLD_MS;
           if (s.progressPanelMode === "detailed") {
-            return renderPanelDetailed(manager, theme, width, clampMaxAgents(s.progressPanelMaxAgents), Date.now());
+            return renderPanelDetailed(
+              manager,
+              theme,
+              width,
+              clampMaxAgents(s.progressPanelMaxAgents),
+              now,
+              stallThresholdMs,
+            );
           }
-          return renderPanel(manager, theme, width);
+          return renderPanel(manager, theme, width, now, stallThresholdMs);
         },
         invalidate: () => {},
         dispose: () => {

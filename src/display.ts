@@ -39,6 +39,12 @@ export interface WorkflowAgentSnapshot {
   sessionId?: string;
   /** Child session file, absent for in-memory child sessions. */
   sessionFile?: string;
+  /**
+   * Epoch ms when this agent started running (carried from the manager's
+   * agentTimestamps). Live surfaces use it to show how long a running agent
+   * has been going; absent on replayed/historical rows without a timestamp.
+   */
+  startedAtMs?: number;
 }
 
 export interface WorkflowSnapshot {
@@ -58,6 +64,12 @@ export interface WorkflowSnapshot {
    * snapshots reconstructed from persisted history.
    */
   startedAtMs?: number;
+  /**
+   * Epoch ms of the most recent progress event for this execution (agent
+   * start/end, phase, log, usage, history). Surfaces measure the stall
+   * warning from this stamp. Absent on persisted-history snapshots.
+   */
+  lastProgressAtMs?: number;
   durationMs?: number;
   result?: unknown;
   tokenUsage?: {
@@ -85,6 +97,11 @@ export interface WorkflowDisplayOptions {
   maxAgents?: number;
   showStatus?: boolean;
   showResultPreviews?: boolean;
+  /**
+   * No-progress window (ms) before the stall warning appears; 0 disables it.
+   * Defaults to {@link DEFAULT_STALL_THRESHOLD_MS}.
+   */
+  stallThresholdMs?: number;
 }
 
 /**
@@ -186,6 +203,55 @@ export function fmtElapsed(ms: number): string {
   if (minutes < 60) return `${minutes}m${String(seconds).padStart(2, "0")}s`;
   const hours = Math.floor(minutes / 60);
   return `${hours}h${String(minutes % 60).padStart(2, "0")}m`;
+}
+
+/** Default no-progress window before the stall warning appears (2 minutes). */
+export const DEFAULT_STALL_THRESHOLD_MS = 120_000;
+
+export interface StallInfo {
+  /** Milliseconds since the last progress event (or the execution start). */
+  silentMs: number;
+  /** True when the run is live and has been silent for at least the threshold. */
+  stalled: boolean;
+  /** The running agent with the earliest start (by elapsed time), when known. */
+  longest?: { label: string; ms: number };
+}
+
+/**
+ * Liveness readout for a live snapshot: how long since any progress event, and
+ * which running agent has been going the longest. A finished snapshot
+ * (`durationMs` set), a missing start time, or a non-positive threshold reports
+ * not-stalled — the warning never fires on history or when disabled.
+ */
+export function stallInfo(
+  snapshot: WorkflowSnapshot,
+  now: number,
+  thresholdMs: number = DEFAULT_STALL_THRESHOLD_MS,
+): StallInfo {
+  if (snapshot.durationMs !== undefined || snapshot.startedAtMs === undefined) {
+    return { silentMs: 0, stalled: false };
+  }
+  const since = snapshot.lastProgressAtMs ?? snapshot.startedAtMs;
+  const silentMs = Math.max(0, now - since);
+  let longest: { label: string; ms: number } | undefined;
+  for (const agent of snapshot.agents) {
+    if (agent.status !== "running" || agent.startedAtMs === undefined) continue;
+    const ms = Math.max(0, now - agent.startedAtMs);
+    if (!longest || ms > longest.ms) longest = { label: agent.label, ms };
+  }
+  const stalled = thresholdMs > 0 && silentMs >= thresholdMs;
+  return { silentMs, stalled, longest };
+}
+
+/**
+ * One-line stall warning for a live surface:
+ * "⚠ no progress 2m10s (audit_auth 3m04s)" — names the longest-running agent
+ * when one is known. Empty string when not stalled.
+ */
+export function fmtStallWarning(info: StallInfo): string {
+  if (!info.stalled) return "";
+  const longest = info.longest ? ` (${shorten(info.longest.label, 32)} ${fmtElapsed(info.longest.ms)})` : "";
+  return `⚠ no progress ${fmtElapsed(info.silentMs)}${longest}`;
 }
 
 /** Full (non-compact) number style for print/text surfaces: locale-grouped digits. */
@@ -396,6 +462,12 @@ function agentTokenCell(agent: WorkflowAgentSnapshot, theme: ThemeLike): string 
   return segment ? theme.fg("dim", ` [${segment}]`) : "";
 }
 
+/** Per-agent elapsed cell (" · ⏱ 3m04s") for a running agent with a start time. */
+function agentElapsedCell(agent: WorkflowAgentSnapshot, now: number, theme: ThemeLike): string {
+  if (agent.status !== "running" || agent.startedAtMs === undefined) return "";
+  return theme.fg("dim", ` · ⏱ ${fmtElapsed(now - agent.startedAtMs)}`);
+}
+
 export function renderWorkflowLines(
   snapshot: WorkflowSnapshot,
   options: WorkflowDisplayOptions = {},
@@ -427,8 +499,12 @@ export function renderWorkflowLines(
     snapshot.durationMs === undefined && snapshot.startedAtMs !== undefined
       ? ` · ⏱ ${fmtElapsed(now - snapshot.startedAtMs)}`
       : "";
+  // Whole-run silence past the threshold surfaces at the top of the workflow,
+  // naming the running agent that has been going the longest.
+  const warning = fmtStallWarning(stallInfo(snapshot, now, options.stallThresholdMs));
+  const stalled = warning ? ` · ${warning}` : "";
   const lines = [
-    `${theme.bold(`◆ Workflow: ${snapshot.name}`)} (${snapshot.doneCount}/${snapshot.agentCount} done${state}${tokenInfo}${elapsed})`,
+    `${theme.bold(`◆ Workflow: ${snapshot.name}`)} (${snapshot.doneCount}/${snapshot.agentCount} done${state}${tokenInfo}${elapsed}${stalled})`,
   ];
 
   const phaseNames = snapshot.phases.length
@@ -474,7 +550,7 @@ export function renderWorkflowLines(
       const order = `[${agent.id}]`;
       const result = showResultPreviews && agent.resultPreview ? ` — ${agent.resultPreview}` : "";
       lines.push(
-        `    ${order} ${statusIcon(agent.status)} ${shorten(agent.label, 48)}${agentTokenCell(agent, theme)}${result}`,
+        `    ${order} ${statusIcon(agent.status)} ${shorten(agent.label, 48)}${agentTokenCell(agent, theme)}${agentElapsedCell(agent, now, theme)}${result}`,
       );
     }
     if (agents.length > visibleAgents.length)
@@ -487,7 +563,7 @@ export function renderWorkflowLines(
     for (const agent of unphased.slice(-maxAgents)) {
       const result = showResultPreviews && agent.resultPreview ? ` — ${agent.resultPreview}` : "";
       lines.push(
-        `    [${agent.id}] ${statusIcon(agent.status)} ${shorten(agent.label, 48)}${agentTokenCell(agent, theme)}${result}`,
+        `    [${agent.id}] ${statusIcon(agent.status)} ${shorten(agent.label, 48)}${agentTokenCell(agent, theme)}${agentElapsedCell(agent, now, theme)}${result}`,
       );
     }
   }
@@ -499,6 +575,7 @@ export function renderWorkflowText(
   snapshot: WorkflowSnapshot,
   completedOrStatus: boolean | RunStatus = false,
   now: number = Date.now(),
+  options: WorkflowDisplayOptions = {},
 ): string {
   const header =
     typeof completedOrStatus === "string"
@@ -506,7 +583,9 @@ export function renderWorkflowText(
       : completedOrStatus
         ? "Workflow completed"
         : "Workflow running";
-  return [header, ...renderWorkflowLines(snapshot, {}, undefined, now)].join("\n");
+  // A paused run is legitimately silent: never flag it as stalled.
+  const lineOptions = completedOrStatus === "paused" ? { ...options, stallThresholdMs: 0 } : options;
+  return [header, ...renderWorkflowLines(snapshot, lineOptions, undefined, now)].join("\n");
 }
 
 function statusLine(snapshot: WorkflowSnapshot, completed: boolean): string {

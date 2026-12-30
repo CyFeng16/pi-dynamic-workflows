@@ -5,11 +5,14 @@
 
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import {
+  DEFAULT_STALL_THRESHOLD_MS,
   fmtElapsed,
   fmtFull,
+  fmtStallWarning,
   fmtTokenSegment,
   recomputeWorkflowSnapshot,
   renderWorkflowText,
+  stallInfo,
   tokenFigures,
   type WorkflowSnapshot,
 } from "./display.js";
@@ -21,6 +24,7 @@ import { registerSavedWorkflow, savedWorkflowCommandAvailability } from "./saved
 import { armForcedWorkflowTurn, buildForcedWorkflowPrompt, WORKFLOW_TOOL_NAME } from "./workflow-editor.js";
 import type { WorkflowManager } from "./workflow-manager.js";
 import type { WorkflowStorage } from "./workflow-saved.js";
+import { loadWorkflowSettings } from "./workflow-settings.js";
 import { openWorkflowNavigator } from "./workflow-ui.js";
 
 const STATUS_ICON: Record<string, string> = {
@@ -45,16 +49,19 @@ function summarizeRun(run: PersistedRunState): string {
   return `${icon} ${run.runId}  ${run.workflowName} [${run.status}] ${done}/${total} agents${tokens}`;
 }
 
-function oneLineProgress(snapshot: WorkflowSnapshot): string {
+function oneLineProgress(snapshot: WorkflowSnapshot, stallThresholdMs: number = DEFAULT_STALL_THRESHOLD_MS): string {
   const total = snapshot.agents.length;
   const done = snapshot.agents.filter((a) => a.status === "done").length;
   const running = snapshot.agents.filter((a) => a.status === "running").length;
   const errs = snapshot.agents.filter((a) => a.status === "error").length;
   const phase = snapshot.currentPhase ? ` · ${snapshot.currentPhase}` : "";
-  const elapsed = snapshot.startedAtMs === undefined ? "" : ` · ⏱ ${fmtElapsed(Date.now() - snapshot.startedAtMs)}`;
+  const now = Date.now();
+  const elapsed = snapshot.startedAtMs === undefined ? "" : ` · ⏱ ${fmtElapsed(now - snapshot.startedAtMs)}`;
+  const warning = fmtStallWarning(stallInfo(snapshot, now, stallThresholdMs));
+  const stalled = warning ? ` · ${warning}` : "";
   return `◆ ${snapshot.name}: ${done}/${total} done${running ? `, ${running} running` : ""}${
     errs ? `, ${errs} err` : ""
-  }${phase}${elapsed}`;
+  }${phase}${elapsed}${stalled}`;
 }
 
 /**
@@ -63,14 +70,20 @@ function oneLineProgress(snapshot: WorkflowSnapshot): string {
  * run was active and is now being watched, false otherwise. Listeners clean up on
  * completion so nothing leaks.
  */
-function watchRun(manager: WorkflowManager, pi: ExtensionAPI, ctx: ExtensionCommandContext, id: string): boolean {
+function watchRun(
+  manager: WorkflowManager,
+  pi: ExtensionAPI,
+  ctx: ExtensionCommandContext,
+  id: string,
+  stallThresholdMs: number = DEFAULT_STALL_THRESHOLD_MS,
+): boolean {
   const active = manager.getRun(id);
   if (active?.status !== "running") return false;
 
   const key = `wf:${id}`;
   const update = () => {
     const run = manager.getRun(id);
-    if (run) ctx.ui.setStatus(key, oneLineProgress(run.snapshot));
+    if (run) ctx.ui.setStatus(key, oneLineProgress(run.snapshot, stallThresholdMs));
   };
   const onEvent = (e: { runId?: string }) => {
     if (!e || e.runId === id) update();
@@ -254,7 +267,8 @@ export function registerWorkflowCommands(
           }
           // A running run streams live progress to the status bar and prints the
           // final snapshot when it finishes — no need to re-run the command.
-          if (watchRun(manager, pi, ctx, id)) {
+          const stallThresholdMs = loadWorkflowSettings({ cwd: getCwd() }).stallThresholdMs;
+          if (watchRun(manager, pi, ctx, id, stallThresholdMs)) {
             ctx.ui.notify(
               ctx.mode === "tui"
                 ? `Watching ${id} — live progress in the status bar; result prints when it finishes.`
@@ -268,7 +282,9 @@ export function registerWorkflowCommands(
             const status = manager.getRun(id)?.status ?? "running";
             const preview = resumePreview(manager.getPersistence?.().load(id) ?? undefined);
             await print(
-              [renderWorkflowText(recomputeWorkflowSnapshot(live), status), preview].filter(Boolean).join("\n"),
+              [renderWorkflowText(recomputeWorkflowSnapshot(live), status, Date.now(), { stallThresholdMs }), preview]
+                .filter(Boolean)
+                .join("\n"),
             );
             return;
           }

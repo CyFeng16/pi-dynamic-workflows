@@ -4091,3 +4091,70 @@ describe("task panel live elapsed time", () => {
     assert.equal(renders, settled, "dispose must clear the tick timer");
   });
 });
+
+// ─── stall warning in the task panel ──────────────────────────────────────────
+
+describe("task panel stall warning", () => {
+  const theme = { fg: (_c: string, t: string) => t, bold: (t: string) => t };
+  const NOW = 10_000_000;
+  const stalledSnapshot = () => ({
+    name: "wf",
+    phases: ["P1"],
+    currentPhase: "P1",
+    logs: [],
+    agents: [
+      { id: 1, label: "audit_auth", status: "running", phase: "P1", prompt: "x", startedAtMs: NOW - 184_000 },
+      { id: 2, label: "scan", status: "running", phase: "P1", prompt: "y", startedAtMs: NOW - 20_000 },
+    ],
+    agentCount: 2,
+    runningCount: 2,
+    doneCount: 0,
+    errorCount: 0,
+    startedAtMs: NOW - 200_000,
+    lastProgressAtMs: NOW - 130_000,
+  });
+  const stalledManager = () => {
+    const snapshot = stalledSnapshot();
+    return {
+      listRuns: () => [
+        {
+          runId: "r1",
+          workflowName: "wf",
+          status: "running",
+          agents: snapshot.agents,
+          logs: [],
+          startedAt: new Date(snapshot.startedAtMs).toISOString(),
+        },
+      ],
+      getRun: () => ({ status: "running", snapshot }),
+    };
+  };
+
+  it("compact row carries the no-progress warning when stalled", async () => {
+    const { renderPanel } = await import("../src/task-panel.js");
+    const lines = renderPanel(stalledManager() as never, theme as never, undefined, NOW);
+    assert.ok(
+      lines.some((l) => l.includes("⚠ no progress 2m10s")),
+      `compact row should warn (got: ${lines.join(" | ")})`,
+    );
+  });
+
+  it("detailed header carries the no-progress warning and agent rows show elapsed", async () => {
+    const { renderPanelDetailed } = await import("../src/task-panel.js");
+    const lines = renderPanelDetailed(stalledManager() as never, theme as never, undefined, 8, NOW);
+    assert.ok(
+      lines.some((l) => l.includes("⚠ no progress 2m10s")),
+      `detailed header should warn (got: ${lines.join(" | ")})`,
+    );
+    const agentLine = lines.find((l) => l.includes("audit_auth"));
+    assert.ok(agentLine?.includes("3m04s"), `running agent row shows elapsed (got: ${agentLine})`);
+  });
+
+  it("honors a configured threshold and disables at 0", async () => {
+    const { renderPanel } = await import("../src/task-panel.js");
+    const raised = renderPanel(stalledManager() as never, theme as never, undefined, NOW, 300_000);
+    assert.ok(!raised.some((l) => l.includes("⚠")), "higher threshold silences the warning");
+    const off = renderPanel(stalledManager() as never, theme as never, undefined, NOW, 0);
+    assert.ok(!off.some((l) => l.includes("⚠")), "0 disables the warning");
+  });
+});

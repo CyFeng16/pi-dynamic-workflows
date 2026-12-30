@@ -35,6 +35,12 @@ export interface WorkflowSettings {
   /** Max agents shown per phase in detailed progress mode (default 8). */
   progressPanelMaxAgents?: number;
   /**
+   * How long a live run may go without any progress event before the workflow
+   * surfaces show a "no progress" warning (ms). Default 120000 (2 minutes);
+   * 0 disables the warning.
+   */
+  stallThresholdMs?: number;
+  /**
    * Persist each workflow subagent transcript as a real pi session file under
    * the standard sessions directory (~/.pi/agent/sessions/<encoded-cwd>/),
    * keyed by the project cwd. Default false: subagent sessions stay in-memory
@@ -236,6 +242,8 @@ function normalizeSettings(value: unknown): WorkflowSettings {
   ) {
     settings.progressPanelMaxAgents = Math.min(1000, Math.floor(raw.progressPanelMaxAgents));
   }
+  const stallThresholdMs = normalizeInteger(raw.stallThresholdMs, 0, Number.MAX_SAFE_INTEGER);
+  if (stallThresholdMs !== undefined) settings.stallThresholdMs = stallThresholdMs;
   if (typeof raw.persistAgentSessions === "boolean") {
     settings.persistAgentSessions = raw.persistAgentSessions;
   }

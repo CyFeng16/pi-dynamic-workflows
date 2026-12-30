@@ -533,4 +533,21 @@ describe("workflow settings", () => {
       assert.deepEqual(loadWorkflowSettings(settingsPath), {});
     });
   });
+
+  it("normalizes stallThresholdMs (0 disables; negatives and non-numbers rejected)", () => {
+    withSettingsPath((settingsPath) => {
+      mkdirSync(dirname(settingsPath), { recursive: true });
+      writeFileSync(settingsPath, JSON.stringify({ stallThresholdMs: 90_000 }), "utf-8");
+      assert.deepEqual(loadWorkflowSettings(settingsPath), { stallThresholdMs: 90_000 });
+
+      writeFileSync(settingsPath, JSON.stringify({ stallThresholdMs: 0 }), "utf-8");
+      assert.deepEqual(loadWorkflowSettings(settingsPath), { stallThresholdMs: 0 });
+
+      writeFileSync(settingsPath, JSON.stringify({ stallThresholdMs: -5 }), "utf-8");
+      assert.deepEqual(loadWorkflowSettings(settingsPath), {});
+
+      writeFileSync(settingsPath, JSON.stringify({ stallThresholdMs: "60s" }), "utf-8");
+      assert.deepEqual(loadWorkflowSettings(settingsPath), {});
+    });
+  });
 });
